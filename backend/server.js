@@ -8,8 +8,14 @@ require("dotenv").config();
 const { AuthService, BusinessError } = require("./services/authService");
 const { BackOfficeAccessService } = require("./services/backOfficeAccessService");
 const { hashSecret } = require("./services/credentialService");
-const { validatePasswordPolicy, validateAccountSecret, validateIntroducedAccountSecrets } = require("./lib/userAccountRules");
+const {
+  validatePasswordPolicy,
+  validateAccountSecret,
+  validateIntroducedAccountSecrets,
+  validateIntroducedCivilIdentityConflicts,
+} = require("./lib/userAccountRules");
 const { GradeBookService } = require("./services/gradeBookService");
+const { toPublicSchool } = require("./lib/publicSchool");
 const { MvpBusinessService } = require("./services/mvpBusinessService");
 const { ReportPdfService } = require("./services/reportPdfService");
 const { createPostgresRepository, initializeRepository } = require("./db/repositoryFactory");
@@ -259,9 +265,31 @@ if (process.env.SOMAFRIK_E2E === "true" || process.env.SOMAFRIK_DISABLE_LOGIN_LO
   }));
 }
 
+// Audit causalité Pré-E1 — exposé uniquement si SOMAFRIK_AUTHZ_TRACE=1 (≠ validation CTO).
+if (String(process.env.SOMAFRIK_AUTHZ_TRACE || "").trim() === "1") {
+  app.get(
+    "/api/debug/notes-authz-trace",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      if (
+        !["Super Administrateur Somafrik", "Admin School", "Enseignant"].includes(
+          req.principal?.role,
+        )
+      ) {
+        throw new BusinessError(403, "Accès debug refusé.");
+      }
+      res.json({
+        kind: "NOTES_AUTHZ_CAUSALITY_LAST",
+        notACtoValidation: true,
+        trace: repository.lastNotesAuthzTrace ?? null,
+      });
+    }),
+  );
+}
+
 app.get("/api/schools", asyncHandler(async (_req, res) => {
   const { platformSchools } = await getRuntime();
-  res.json(platformSchools);
+  res.json(platformSchools.map(toPublicSchool));
 }));
 
 app.get("/api/schools/:code", asyncHandler(async (req, res) => {
@@ -277,7 +305,7 @@ app.get("/api/schools/:code", asyncHandler(async (req, res) => {
     return res.status(404).json({ message: "Code etablissement invalide" });
   }
 
-  res.json(foundSchool);
+  res.json(toPublicSchool(foundSchool));
 }));
 
 app.post("/api/backoffice/login", loginRateLimiter, asyncHandler(async (req, res) => {
@@ -292,6 +320,44 @@ app.post("/api/backoffice/login", loginRateLimiter, asyncHandler(async (req, res
       req.body?.schoolCode;
     const children = sanitizeUsersForResponse(resolveParentChildren(response.user, state, schoolCode));
     response.user = { ...response.user, children };
+  }
+  // HOTFIX-PRE-E1-02 : enrichir la session enseignant avec affectations BO (IDs stables),
+  // sans élargir les droits — alimente principal.classNames pour les gardes notes.
+  if (response?.user?.role === "Enseignant") {
+    const state = await getAuthoritativeBackOfficeState();
+    const {
+      resolveTeacherAssignments,
+      resolveTeacherAssignedClasses,
+    } = require("./services/authService");
+    const userId = String(response.user.id ?? "").trim();
+    const identifier = String(response.user.identifier ?? "").trim().toLowerCase();
+    const linkedTeachers = (state.teachers ?? []).filter((row) => {
+      const ids = [row.userId, row.id, row.publicId, row.contactId].map((value) =>
+        String(value ?? "").trim(),
+      );
+      if (userId && ids.includes(userId)) return true;
+      return identifier && String(row.identifier ?? "").trim().toLowerCase() === identifier;
+    });
+    const teacher =
+      linkedTeachers.find(
+        (row) => resolveTeacherAssignments(row, response.user, state.assignments ?? []).length > 0,
+      ) ??
+      linkedTeachers[0] ??
+      null;
+    if (teacher) {
+      const assignments = resolveTeacherAssignments(teacher, response.user, state.assignments ?? []);
+      const assignedClasses = resolveTeacherAssignedClasses(
+        teacher,
+        response.user,
+        state.assignments ?? [],
+      );
+      response.user = {
+        ...response.user,
+        assignments,
+        assignedClasses,
+        courses: [...new Set(assignments.map((item) => item.course).filter(Boolean))],
+      };
+    }
   }
   await sendAuthenticatedResponse(req, res, response, "backoffice_login");
 }));
@@ -393,10 +459,39 @@ app.post("/api/auth/change-password", requireAuth, asyncHandler(async (req, res)
   await auditService.record(req, "change_own_password", "user", req.principal.sub, {
     oldTemporaryPasswordInvalidated: true,
   });
-  const safeUser = {
+  let safeUser = {
     ...sanitizeUserForResponse(updatedUser),
     mustChangePassword: false,
   };
+  // HOTFIX-PRE-E1-02 : ne pas perdre assignedClasses après change-password.
+  if (safeUser.role === "Enseignant") {
+    const state = await getAuthoritativeBackOfficeState();
+    const {
+      resolveTeacherAssignments,
+      resolveTeacherAssignedClasses,
+    } = require("./services/authService");
+    const userId = String(safeUser.id ?? req.principal.sub ?? "").trim();
+    const linkedTeachers = (state.teachers ?? []).filter((row) =>
+      [row.userId, row.id, row.publicId, row.contactId].some(
+        (value) => String(value ?? "").trim() === userId,
+      ),
+    );
+    const teacher =
+      linkedTeachers.find(
+        (row) => resolveTeacherAssignments(row, safeUser, state.assignments ?? []).length > 0,
+      ) ??
+      linkedTeachers[0] ??
+      null;
+    if (teacher) {
+      const assignments = resolveTeacherAssignments(teacher, safeUser, state.assignments ?? []);
+      safeUser = {
+        ...safeUser,
+        assignments,
+        assignedClasses: resolveTeacherAssignedClasses(teacher, safeUser, state.assignments ?? []),
+        courses: [...new Set(assignments.map((item) => item.course).filter(Boolean))],
+      };
+    }
+  }
   const rolePermissionsMap = await getRolePermissionsMap();
   const principal = buildPrincipal(
     { user: safeUser },
@@ -1114,6 +1209,14 @@ app.put("/api/backoffice/state", requireAuth, asyncHandler(async (req, res) => {
     const first = credentialErrors[0];
     throw new BusinessError(400, first.message);
   }
+  const identityErrors = validateIntroducedCivilIdentityConflicts(
+    currentState,
+    requestedState,
+    effectiveTouchedKeys,
+  );
+  if (identityErrors.length) {
+    throw new BusinessError(409, identityErrors[0].message);
+  }
 
   let nextState;
   if (isTeacherNotesPrincipal(req.principal)) {
@@ -1176,7 +1279,19 @@ app.put("/api/backoffice/state", requireAuth, asyncHandler(async (req, res) => {
     classes: saved.classes?.length ?? 0,
     roles: Object.keys(saved.rolePermissions ?? {}).length,
   });
-  res.json(scopedBackOfficeStateForResponse(saved, req.principal));
+  // HOTFIX-SYNC-01 / PRE-E1-02B : syncAck observable, strictement lié à cette requête.
+  // Ne jamais lire repository.lastSyncAck (état mutable partagé → fuite inter-requêtes).
+  const response = scopedBackOfficeStateForResponse(saved, req.principal);
+  if (saved?.syncAck && typeof saved.syncAck === "object") {
+    response.syncAck = saved.syncAck;
+  }
+  // Lot 2 / T1 — identitySyncAck.skips[] toujours présent (tableau, éventuellement vide).
+  // Extraire AVANT sanitize/save : sanitizeBackOfficeState ne persiste pas ce champ.
+  const rawSkips = nextStateWithCourses?.identitySyncAck?.skips;
+  response.identitySyncAck = {
+    skips: Array.isArray(rawSkips) ? rawSkips : [],
+  };
+  res.json(response);
 }));
 
 app.post("/api/backoffice/bulletin-design/preview", requireAuth, asyncHandler(async (req, res) => {
@@ -1295,10 +1410,12 @@ async function getRuntime() {
   applyStoredUserOverlay(dataset, storedState);
   const mergedStudents = mergeRowsByIdentity(dataset.students ?? [], storedState?.students ?? []);
   const mergedRelations = mergeRowsByIdentity([], storedState?.relations ?? []);
+  const mergedTeachers = mergeRowsByIdentity(dataset.teachers ?? [], storedState?.teachers ?? []);
   const authService = new AuthService({
     school: dataset.school,
     schools: dataset.platformSchools,
-    teachers: dataset.teachers,
+    // HOTFIX-PRE-E1-02 : enseignants BO + PG pour résoudre assignedClasses à la connexion mobile.
+    teachers: mergedTeachers,
     students: mergedStudents,
     relations: mergedRelations,
     userAccounts: dataset.userAccounts,
@@ -2598,54 +2715,58 @@ function mergeScopedBackOfficeState(
       return finalize ? finalize(mergedRows, current[entity] ?? [], principal) : mergedRows;
     };
 
-    return applyDeletedRows({
-      ...current,
-      ...requested,
-      schools: mergeEntity("schools", finalizeSuperAdminSchoolValidation),
-      users: mergeEntity("users", finalizeSuperAdminUserValidation),
-      countries: mergeEntity("countries"),
-      contacts: mergeEntity("contacts"),
-      relations: mergeEntity("relations"),
-      subscriptions: mergeEntity("subscriptions"),
-      notifications: mergeEntity("notifications"),
-      students: mergeEntity("students"),
-      teachers: mergeEntity("teachers"),
-      classes: mergeEntity("classes"),
-      courses: mergeEntity("courses"),
-      assignments: mergeEntity("assignments"),
-      courseSchedules: mergeEntity("courseSchedules"),
-      payments: mergeEntity("payments"),
-      paymentStatuses: mergeEntity("paymentStatuses"),
-      feeGrids: mergeEntity("feeGrids"),
-      schoolFeeItems: mergeEntity("schoolFeeItems"),
-      studentFees: mergeEntity("studentFees"),
-      feeTariffHistory: mergeEntity("feeTariffHistory"),
-      presences: mergeEntity("presences"),
-      notes: mergeEntity("notes"),
-      evaluations: mergeEntity("evaluations"),
-      exams: mergeEntity("exams"),
-      bulletins: mergeEntity("bulletins"),
-      documents: mergeEntity("documents"),
-      announcements: mergeEntity("announcements"),
-      messages: mergeEntity("messages"),
-      rolePermissions: {
-        ...current.rolePermissions,
-        ...(requested.rolePermissions ?? {}),
-      },
-      academicConfigs: mergeAcademicConfigs(
-        current.academicConfigs,
-        requested.academicConfigs ?? {},
-        true,
-      ),
-      dashboardChartConfig: sanitizeDashboardChartConfig(
-        requested.dashboardChartConfig ?? current.dashboardChartConfig,
-      ),
-      deletedRows: mergeDeletedRows(
-        current.deletedRows,
-        detectDeletedRows(current, requested, deletionScope),
-      ),
-      updatedAt: new Date().toISOString(),
-    });
+    return {
+      ...applyDeletedRows({
+        ...current,
+        ...requested,
+        schools: mergeEntity("schools", finalizeSuperAdminSchoolValidation),
+        users: mergeEntity("users", finalizeSuperAdminUserValidation),
+        countries: mergeEntity("countries"),
+        contacts: mergeEntity("contacts"),
+        relations: mergeEntity("relations"),
+        subscriptions: mergeEntity("subscriptions"),
+        notifications: mergeEntity("notifications"),
+        students: mergeEntity("students"),
+        teachers: mergeEntity("teachers"),
+        classes: mergeEntity("classes"),
+        courses: mergeEntity("courses"),
+        assignments: mergeEntity("assignments"),
+        courseSchedules: mergeEntity("courseSchedules"),
+        payments: mergeEntity("payments"),
+        paymentStatuses: mergeEntity("paymentStatuses"),
+        feeGrids: mergeEntity("feeGrids"),
+        schoolFeeItems: mergeEntity("schoolFeeItems"),
+        studentFees: mergeEntity("studentFees"),
+        feeTariffHistory: mergeEntity("feeTariffHistory"),
+        presences: mergeEntity("presences"),
+        notes: mergeEntity("notes"),
+        evaluations: mergeEntity("evaluations"),
+        exams: mergeEntity("exams"),
+        bulletins: mergeEntity("bulletins"),
+        documents: mergeEntity("documents"),
+        announcements: mergeEntity("announcements"),
+        messages: mergeEntity("messages"),
+        rolePermissions: {
+          ...current.rolePermissions,
+          ...(requested.rolePermissions ?? {}),
+        },
+        academicConfigs: mergeAcademicConfigs(
+          current.academicConfigs,
+          requested.academicConfigs ?? {},
+          true,
+        ),
+        dashboardChartConfig: sanitizeDashboardChartConfig(
+          requested.dashboardChartConfig ?? current.dashboardChartConfig,
+        ),
+        deletedRows: mergeDeletedRows(
+          current.deletedRows,
+          detectDeletedRows(current, requested, deletionScope),
+        ),
+        updatedAt: new Date().toISOString(),
+      }),
+      // Lot 2 / T1 — ephemeral (non persisté par sanitizeBackOfficeState)
+      identitySyncAck: { skips: [] },
+    };
   }
 
   if (principal.role === "Admin Pays") {
@@ -2659,7 +2780,8 @@ function mergeScopedBackOfficeState(
       detectDeletedRows(scopedCurrent, scopedRequested, countryDeletionScope),
     );
 
-    return applyDeletedRows({
+    return {
+      ...applyDeletedRows({
       ...current,
       schools: applyCountryAdminSchoolValidation(
         mergeScopedEntityIfTouched("schools", current, scopedRequested, scopedCurrent, touchedKeys),
@@ -2702,7 +2824,10 @@ function mergeScopedBackOfficeState(
       rolePermissions: current.rolePermissions,
       deletedRows,
       updatedAt: new Date().toISOString(),
-    });
+    }),
+      // Lot 2 / T1 — ephemeral
+      identitySyncAck: { skips: [] },
+    };
   }
 
   const scopedCurrent = scopeBackOfficeState(current, principal);
@@ -2741,17 +2866,36 @@ function mergeScopedBackOfficeState(
     scopedCurrent,
     touchedKeys,
   );
+  const mergedAssignmentsForSync = mergeScopedEntityIfTouched(
+    "assignments",
+    current,
+    scopedRequested,
+    scopedCurrent,
+    touchedKeys,
+  );
   const teacherSync =
     usersTouched || teachersTouched
-      ? userTeacherSyncService.syncTeachersFromUserAccounts({
-          ...current,
-          users: mergedUsers,
-          teachers: mergedTeachers,
-          contacts: mergedContacts,
-        })
+      ? userTeacherSyncService.syncTeachersFromUserAccounts(
+          {
+            ...current,
+            users: mergedUsers,
+            teachers: mergedTeachers,
+            contacts: mergedContacts,
+            // §4.1 — départage multi-TEACHERS-* via affectations du même PUT
+            assignments: mergedAssignmentsForSync,
+          },
+          {
+            // §4.1.b — distinguer PUT étranger vs écriture identitaire
+            previousUsers: current.users ?? [],
+            previousTeachers: current.teachers ?? [],
+            usersTouched,
+            teachersTouched,
+          },
+        )
       : null;
   const syncedTeachers = teacherSync?.teachers ?? current.teachers;
   const syncedContacts = teacherSync?.contacts ?? mergedContacts;
+  const identitySyncSkips = Array.isArray(teacherSync?.skips) ? teacherSync.skips : [];
   const mergedCourses = mergeScopedEntityIfTouched(
     "courses",
     current,
@@ -2760,7 +2904,8 @@ function mergeScopedBackOfficeState(
     touchedKeys,
   );
 
-  return applyDeletedRows({
+  return {
+    ...applyDeletedRows({
     ...current,
     schools: mergeScopedEntityIfTouched("schools", current, scopedRequested, scopedCurrent, touchedKeys),
     users: mergedUsers,
@@ -2809,13 +2954,7 @@ function mergeScopedBackOfficeState(
           scopedCurrent.courses,
         )
       : current.courses,
-    assignments: mergeScopedEntityIfTouched(
-      "assignments",
-      current,
-      scopedRequested,
-      scopedCurrent,
-      touchedKeys,
-    ),
+    assignments: mergedAssignmentsForSync,
     courseSchedules: mergeScopedEntityIfTouched(
       "courseSchedules",
       current,
@@ -2910,7 +3049,10 @@ function mergeScopedBackOfficeState(
       : current.auditLog,
     deletedRows,
     updatedAt: new Date().toISOString(),
-  });
+  }),
+    // Lot 2 / T1 — propager skips sync (ephemeral, non persisté)
+    identitySyncAck: { skips: identitySyncSkips },
+  };
 }
 
 /** Fusionne le journal d'audit (SEC-004) client + serveur, dédupliqué par id, plafonné à 200. */
@@ -3063,6 +3205,21 @@ const CRITICAL_AUDIT_COLLECTIONS = [
   { key: "payments", entityType: "payment", label: (row) => row.publicId ?? row.id },
   { key: "bulletins", entityType: "bulletin", label: (row) => row.studentName ?? row.id },
   { key: "rolePermissions", entityType: "role_permissions", label: (row) => row.role ?? row.id },
+  // HOTFIX-RBAC-ADMIN-01 — audit classes/enseignants/affectations côté serveur (jamais via auditLog client).
+  { key: "classes", entityType: "class", label: (row) => row.name ?? row.id },
+  {
+    key: "teachers",
+    entityType: "teacher",
+    label: (row) =>
+      `${row.lastName ?? ""} ${row.firstName ?? ""}`.trim() || row.name || row.publicId || row.id,
+  },
+  {
+    key: "assignments",
+    entityType: "assignment",
+    label: (row) =>
+      [row.teacherName, row.subject ?? row.course, row.className].filter(Boolean).join(" · ") ||
+      row.id,
+  },
 ];
 
 async function auditCriticalStateChanges(req, beforeState = {}, afterState = {}) {
@@ -4072,7 +4229,10 @@ app.use((error, _req, res, _next) => {
     if (error.statusCode >= 500) {
       console.error(error);
     }
-    return res.status(error.statusCode).json({ message: error.message });
+    return res.status(error.statusCode).json({
+      message: error.message,
+      ...(error.code ? { code: error.code } : {}),
+    });
   }
 
   console.error(error);

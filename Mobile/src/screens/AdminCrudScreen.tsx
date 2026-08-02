@@ -11,6 +11,7 @@ import {
   View,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
+import * as Crypto from "expo-crypto";
 import * as ImagePicker from "expo-image-picker";
 import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../navigation/AppNavigator";
@@ -25,7 +26,13 @@ import { validateCourseTeacherRule } from "../lib/pedagogyGovernance";
 import { PENDING_VALIDATION_STATUS } from "../lib/orgHierarchy";
 import { CONTACT_PROVISIONING_HINT, entityCreateViaContactsOnly } from "../lib/contactProvisioning";
 import { useFloatingTabBarLayout } from "../lib/screenLayout";
-import { isTeacherUserRole, upsertTeacherFromUser } from "../lib/userTeacherSync";
+import {
+  applyTeacherSyncUiAfterUserSave,
+  createTeacherRecordId,
+  isTeacherUserRole,
+  upsertTeacherFromUser,
+  type TeacherIdentitySkip,
+} from "../lib/userTeacherSync";
 
 type Props = NativeStackScreenProps<RootStackParamList, "AdminCrud">;
 
@@ -525,22 +532,39 @@ export default function AdminCrudScreen({ route }: Props) {
     if (entity === "users") {
       const userItem = nextItem as UserAccount;
       if (isTeacherUserRole(userItem.role)) {
-      const syncedTeachers = upsertTeacherFromUser(teachersData, userItem);
-      const syncedTeacher = syncedTeachers.find(
-        (teacher) =>
-          String(teacher.userId ?? "") === String(userItem.id) ||
-          normalize(String(teacher.identifier ?? "")) === normalize(String(userItem.identifier ?? ""))
-      );
-      if (syncedTeacher) {
-        const existsInTeachers = teachersData.some(
-          (teacher) => String(teacher.id) === String(syncedTeacher.id)
-        );
-        if (existsInTeachers) {
-          updateItem("teachers", syncedTeacher);
-        } else {
-          createItem("teachers", syncedTeacher);
+        const skips: TeacherIdentitySkip[] = [];
+        let syncedTeachers;
+        try {
+          syncedTeachers = upsertTeacherFromUser(teachersData, userItem, {
+            assignments: assignmentsData,
+            skips,
+          });
+        } catch (error: any) {
+          if (error?.code === "TEACHER_CANON_AMBIGUOUS") {
+            Alert.alert(
+              "Ambiguïté enseignant",
+              `${String(error.message)}\n\nCode: TEACHER_CANON_AMBIGUOUS`,
+            );
+            return;
+          }
+          throw error;
         }
-      }
+
+        const uiResult = applyTeacherSyncUiAfterUserSave({
+          teachersBefore: teachersData,
+          user: userItem,
+          syncedTeachers,
+          skips,
+          createTeacher: (teacher) => createItem("teachers", teacher as any),
+          updateTeacher: (teacher) => updateItem("teachers", teacher as any),
+        });
+
+        // AC-M7 UI : skip multi-twin → alerte + arrêt immédiat (0 create/update fiche)
+        if (uiResult.stopped) {
+          Alert.alert("Identité enseignant", uiResult.operatorMessage ?? "Mutation enseignant bloquée.");
+          setVisible(false);
+          return;
+        }
       }
     }
 
@@ -2064,6 +2088,10 @@ function splitList(value?: string) {
 }
 
 function createInternalId(prefix: string) {
+  // Lot 1 — nouvelles fiches enseignant : canon TEACHERS-* uniquement
+  if (String(prefix ?? "").trim().toLowerCase() === "teachers") {
+    return createTeacherRecordId();
+  }
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
@@ -2238,7 +2266,11 @@ function getRoleDefaults(role?: string, schoolCode = "") {
 }
 
 function generateTemporaryPassword() {
-  return `SF-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+  const bytes = Crypto.getRandomValues(new Uint8Array(16));
+  const token = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"))
+    .join("")
+    .toUpperCase();
+  return `SF-${token}-${String(bytes[0]).padStart(3, "0")}`;
 }
 
 function generateUserIdentifier(usersData: any[], role?: string) {
